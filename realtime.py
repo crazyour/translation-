@@ -58,6 +58,7 @@ MIN_SPEECH_MS = 400
 END_SILENCE_MS = 800
 MAX_SEGMENT_S = 5
 MAX_SENTENCE_CHARS = 60
+MAX_TRANSLATION_WAIT_S = 2
 PRE_ROLL_MS = 300
 
 TAG_RE = re.compile(r"<\|[^|]+?\|>")
@@ -323,6 +324,30 @@ class SentenceBoundaryDetector:
         consumed_length = len(raw) - len(remainder)
         raw_prefix = raw[:consumed_length]
         return _format_source(raw_prefix, language), remainder
+
+    def pop_timed(self, raw: str) -> tuple[str, str] | None:
+        """Choose a WtP boundary when the pending text has waited too long."""
+        text, language, _ = _boundary_text(raw)
+        if not text:
+            return None
+        if len(text) > self.max_sentence_chars:
+            boundary = self._length_boundary(text, language)
+        else:
+            minimum = max(4, min(12, len(text) // 3))
+            parts = self.model.split(
+                text, lang_code=language, style="ud",
+                min_length=minimum, max_length=max(len(text), minimum + 1),
+                algorithm="viterbi",
+            )
+            boundary = len(parts[0]) if len(parts) > 1 else None
+        # With no useful internal boundary, submit the entire available phrase.
+        boundary = boundary or len(text)
+        validated = _validated_source_prefix(raw, text[:boundary])
+        if validated is None:
+            return None
+        _, remainder = validated
+        consumed = raw[:len(raw) - len(remainder)]
+        return _format_source(consumed, language), remainder
 
 
 class MicSegmenter:
@@ -652,7 +677,8 @@ class AsrWorker(threading.Thread):
 class TranslateWorker(threading.Thread):
     def __init__(self, in_q: queue.Queue, out_q: queue.Queue, device: torch.device,
                  model_path: Path, model_kind: str = "quality",
-                 max_sentence_chars: int = MAX_SENTENCE_CHARS):
+                 max_sentence_chars: int = MAX_SENTENCE_CHARS,
+                 max_translation_wait_s: int = MAX_TRANSLATION_WAIT_S):
         super().__init__(daemon=True, name="translate")
         self.in_q = in_q
         self.out_q = out_q
@@ -661,6 +687,8 @@ class TranslateWorker(threading.Thread):
         self.model_kind = model_kind
         self.history: list[tuple[str, str]] = []
         self.pending_source = ""
+        self.pending_since: float | None = None
+        self.max_translation_wait_s = max_translation_wait_s
         self.segmenter = SentenceBoundaryDetector(
             WTP_MODEL_DIR, max_sentence_chars
         )
@@ -668,7 +696,12 @@ class TranslateWorker(threading.Thread):
     def update_max_sentence_chars(self, characters: int):
         self.segmenter.update_max_length(characters)
 
+    def update_max_translation_wait(self, seconds: int):
+        self.max_translation_wait_s = max(1, min(30, int(seconds)))
+
     def _extract_ready_sentences(self, addition: str) -> list[str]:
+        if not self.pending_source and addition:
+            self.pending_since = time.monotonic()
         self.pending_source = _join_transcript(self.pending_source, addition)
         ready = []
         for _ in range(24):
@@ -680,7 +713,19 @@ class TranslateWorker(threading.Thread):
                 break
             ready.append(source)
             self.pending_source = remainder
+            self.pending_since = time.monotonic() if remainder else None
         return ready
+
+    def _extract_timed_sentence(self) -> list[str]:
+        if (not self.pending_source or self.pending_since is None or
+                time.monotonic() - self.pending_since < self.max_translation_wait_s):
+            return []
+        result = self.segmenter.pop_timed(self.pending_source)
+        if result is None:
+            return []
+        source, self.pending_source = result
+        self.pending_since = time.monotonic() if self.pending_source else None
+        return [source]
 
     def run(self):
         try:
@@ -704,17 +749,22 @@ class TranslateWorker(threading.Thread):
             return
 
         while True:
-            item = self.in_q.get()
+            try:
+                item = self.in_q.get(timeout=0.1)
+            except queue.Empty:
+                item = TranslationRequest(kind="tick")
             if item is None:
                 return
             if item.kind == "clear":
                 self.pending_source = ""
+                self.pending_since = None
                 self.history.clear()
                 continue
-            if item.kind != "append":
+            if item.kind not in ("append", "tick"):
                 continue
             try:
-                ready = self._extract_ready_sentences(item.text)
+                ready = self._extract_ready_sentences(item.text) if item.kind == "append" else []
+                ready.extend(self._extract_timed_sentence())
                 if ready:
                     self.out_q.put(UiEvent(
                         "status", "翻译中…（CPU 模式可能需要较长时间）"
@@ -765,17 +815,22 @@ class TranslateWorker(threading.Thread):
             return
 
         while True:
-            item = self.in_q.get()
+            try:
+                item = self.in_q.get(timeout=0.1)
+            except queue.Empty:
+                item = TranslationRequest(kind="tick")
             if item is None:
                 return
             if item.kind == "clear":
                 self.pending_source = ""
+                self.pending_since = None
                 self.history.clear()
                 continue
-            if item.kind != "append":
+            if item.kind not in ("append", "tick"):
                 continue
             try:
-                ready = self._extract_ready_sentences(item.text)
+                ready = self._extract_ready_sentences(item.text) if item.kind == "append" else []
+                ready.extend(self._extract_timed_sentence())
                 if ready:
                     self.out_q.put(UiEvent("status", "NLLB 翻译中…"))
                 for source in ready:
@@ -822,6 +877,7 @@ class RealtimeApp:
         segment_seconds: int = MAX_SEGMENT_S,
         segment_mode: str = "smart",
         max_sentence_chars: int = MAX_SENTENCE_CHARS,
+        max_translation_wait_s: int = MAX_TRANSLATION_WAIT_S,
     ):
         self.device = device
         self.translation_model = translation_model
@@ -832,6 +888,7 @@ class RealtimeApp:
         self.segment_seconds = max(1, min(30, segment_seconds))
         self.segment_mode = segment_mode if segment_mode in ("fixed", "smart") else "smart"
         self.max_sentence_chars = max(20, min(200, int(max_sentence_chars)))
+        self.max_translation_wait_s = max(1, min(30, int(max_translation_wait_s)))
         self.min_speech_ms = MIN_SPEECH_MS
         self.end_silence_ms = END_SILENCE_MS
         self.pre_roll_ms = PRE_ROLL_MS
@@ -873,7 +930,7 @@ class RealtimeApp:
         translation_path = get_translation_path(translation_model, device)
         self.translator = TranslateWorker(
             self.text_q, self.ui_q, self.device, translation_path,
-            translation_model, self.max_sentence_chars,
+            translation_model, self.max_sentence_chars, self.max_translation_wait_s,
         )
         self._translation_path = translation_path
 
@@ -1625,7 +1682,7 @@ class RealtimeApp:
         window = tk.Toplevel(self.root)
         self._advanced_window = window
         window.title("高级分段设置")
-        window.geometry("440x540")
+        window.geometry("440x590")
         window.resizable(False, False)
         window.configure(bg=self.BG)
         window.transient(self.root)
@@ -1650,6 +1707,7 @@ class RealtimeApp:
         min_var = tk.StringVar(value=f"{self.min_speech_ms / 1000:g}")
         pause_var = tk.StringVar(value=f"{self.end_silence_ms / 1000:g}")
         sentence_length_var = tk.StringVar(value=str(self.max_sentence_chars))
+        translation_wait_var = tk.StringVar(value=str(self.max_translation_wait_s))
         pre_roll_var = tk.StringVar(value=str(self.pre_roll_ms))
         sensitivity_var = tk.StringVar(value=min(
             self.SENSITIVITY_THRESHOLDS,
@@ -1703,6 +1761,7 @@ class RealtimeApp:
         add_field(segment_form, 2, "最短语音", min_var, "秒")
         pause_widget = add_field(segment_form, 3, "停顿截断", pause_var, "秒")
         add_field(segment_form, 4, "最长句长", sentence_length_var, "字")
+        add_field(segment_form, 5, "最长翻译等待", translation_wait_var, "秒")
 
         add_section("声音检测")
         audio_form = tk.Frame(
@@ -1748,6 +1807,7 @@ class RealtimeApp:
                 min_seconds = float(min_var.get())
                 pause_seconds = float(pause_var.get())
                 sentence_characters = int(sentence_length_var.get())
+                translation_wait = int(translation_wait_var.get())
                 pre_roll_ms = int(pre_roll_var.get())
             except ValueError:
                 error_var.set("请在设置中输入有效数字")
@@ -1764,6 +1824,8 @@ class RealtimeApp:
                     raise ValueError("停顿截断需要在 0.2–3 秒之间")
                 if not 20 <= sentence_characters <= 200:
                     raise ValueError("最长句长需要在 20–200 字之间")
+                if not 1 <= translation_wait <= 30:
+                    raise ValueError("最长翻译等待需要在 1–30 秒之间")
                 if not 0 <= pre_roll_ms <= 1000:
                     raise ValueError("前置保留需要在 0–1000 毫秒之间")
             except ValueError as exc:
@@ -1779,6 +1841,7 @@ class RealtimeApp:
             self.min_speech_ms = round(min_seconds * 1000)
             self.end_silence_ms = round(pause_seconds * 1000)
             self.max_sentence_chars = sentence_characters
+            self.max_translation_wait_s = translation_wait
             self.pre_roll_ms = pre_roll_ms
             self.energy_threshold = self.SENSITIVITY_THRESHOLDS[sensitivity_var.get()]
             self.segment_mode_var.set(self.SEGMENT_MODE_LABELS[self.segment_mode])
@@ -1787,6 +1850,7 @@ class RealtimeApp:
             self.translator.update_max_sentence_chars(
                 self.max_sentence_chars
             )
+            self.translator.update_max_translation_wait(translation_wait)
             self._apply_segmenter_settings()
             close_window()
 
@@ -2016,6 +2080,11 @@ def main():
             f"（字符，默认 {MAX_SENTENCE_CHARS}）"
         ),
     )
+    parser.add_argument(
+        "--max-translation-wait",
+        type=int, choices=range(1, 31), default=MAX_TRANSLATION_WAIT_S,
+        metavar="1-30", help="识别文字等待 WtP 完整句的最长秒数（默认 2）",
+    )
     parser.add_argument("--list-mics", action="store_true", help="列出可用麦克风后退出")
     args = parser.parse_args()
 
@@ -2058,7 +2127,7 @@ def main():
     app = RealtimeApp(
         device, args.mic, args.system_audio, args.capture_system_audio,
         args.translation_model, args.device, args.segment_seconds,
-        args.segment_mode, args.max_sentence_chars,
+        args.segment_mode, args.max_sentence_chars, args.max_translation_wait,
     )
     app.run()
 
